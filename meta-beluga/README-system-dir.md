@@ -14,6 +14,20 @@ Fastboot menu             |  Android Recovery
 To get into the fastboot menu you can use the `adb reboot bootloader` command when booted to Android Wear. Make sure you have ADB debugging enabled on Android Wear.
 From the fastboot menu you can boot to the Android Recovery.
 
+The local AsteroidOS layer has no physical-button sequence for Beluga, but
+AsteroidOS Beluga documentation relayed on 2026-11-21 gives this candidate:
+
+1. Use the bottom button to power on or hard-reset the watch; long-press it for
+   up to ten seconds until it reboots.
+2. Immediately press the upper/top-right hardware button while it boots to
+   enter the boot menu.
+3. Use the upper/top button to cycle to `Fastboot`.
+4. Press the bottom button to select it and enter Fastboot.
+
+This is a documented candidate, not an executed qualification. Do not use a
+sequence from another watch model. Demonstrate this exact sequence once on the
+target Beluga, without ADB or watch userspace, before the 168-hour run.
+
 ## 2. Getting the system files.
 
 It is very likely that you are currently running an up-to-date version of WearOS on the Huawei Watch. This version may be incompatible/unsupported by AsteroidOS. We need to go back to an older version to get the system and firmware files known to work with AsteroidOS.

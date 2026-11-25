@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 09:50:00 -0800
+Subject: [PATCH] wcnss: make control paths freezer-safe
+
+Use try-locking for userspace/sysfs PIL control, return busy before entering the
+freezer path, wake and drain char readers on remove, and preserve trigger error
+values across the first-configuration failure path.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+
+--- a/drivers/soc/qcom/wcnss/wcnss_wlan.c
++++ b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+@@ -465,8 +465,9 @@
+ static void *wcnss_ipc_log;
+ 
+ static DEFINE_MUTEX(wcnss_file_lifecycle_lock);
+-static DECLARE_WAIT_QUEUE_HEAD(wcnss_file_lifecycle_wait);
++static DECLARE_COMPLETION(wcnss_file_drained);
+ static atomic_t wcnss_file_open_count = ATOMIC_INIT(0);
++static atomic_t wcnss_file_closing = ATOMIC_INIT(1);
+ static bool wcnss_accepting_opens;
+ 
+ static int wcnss_file_lifetime_get(void)
+@@ -476,7 +477,8 @@
+ 		mutex_unlock(&wcnss_file_lifecycle_lock);
+ 		return -ENODEV;
+ 	}
+-	atomic_inc(&wcnss_file_open_count);
++	if (atomic_inc_return(&wcnss_file_open_count) == 1)
++		reinit_completion(&wcnss_file_drained);
+ 	mutex_unlock(&wcnss_file_lifecycle_lock);
+ 	return 0;
+ }
+@@ -484,13 +486,16 @@
+ static void wcnss_file_lifetime_put(void)
+ {
+ 	if (atomic_dec_and_test(&wcnss_file_open_count))
+-		wake_up_all(&wcnss_file_lifecycle_wait);
++		complete_all(&wcnss_file_drained);
+ }
+ 
+ static void wcnss_start_accepting_opens(void)
+ {
+ 	mutex_lock(&wcnss_file_lifecycle_lock);
++	atomic_set(&wcnss_file_closing, 0);
+ 	wcnss_accepting_opens = true;
++	if (!atomic_read(&wcnss_file_open_count))
++		complete_all(&wcnss_file_drained);
+ 	mutex_unlock(&wcnss_file_lifecycle_lock);
+ }
+ 
+@@ -498,9 +503,12 @@
+ {
+ 	mutex_lock(&wcnss_file_lifecycle_lock);
+ 	wcnss_accepting_opens = false;
++	atomic_set(&wcnss_file_closing, 1);
+ 	mutex_unlock(&wcnss_file_lifecycle_lock);
+-	wait_event(wcnss_file_lifecycle_wait,
+-		   !atomic_read(&wcnss_file_open_count));
++	if (penv)
++		wake_up_all(&penv->read_wait);
++	if (atomic_read(&wcnss_file_open_count))
++		wait_for_completion(&wcnss_file_drained);
+ }
+ 
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+@@ -516,9 +524,15 @@
+ 	bool closing;
+ };
+ 
++enum wcnss_pil_pm_mode {
++	WCNSS_PIL_PM_TRY,
++	WCNSS_PIL_PM_HELD,
++	WCNSS_PIL_PM_WAIT,
++};
++
+ void wcnss_disable_pc_remove_req(void);
+ void wcnss_disable_pc_add_req(void);
+-static void wcnss_pil_suspend_lock(void);
++static int wcnss_pil_suspend_lock(enum wcnss_pil_pm_mode mode);
+ static void wcnss_pil_suspend_unlock(void);
+ 
+ #endif
+@@ -545,7 +559,8 @@
+ 	.release = wcnss_pil_control_release,
+ };
+ 
+-static int wcnss_pil_get_locked(struct wcnss_pil_control *control)
++static int wcnss_pil_get_locked(struct wcnss_pil_control *control,
++				enum wcnss_pil_pm_mode pm_mode)
+ {
+ 	void *pil = NULL;
+ 	int retry = 0;
+@@ -554,7 +569,9 @@
+ 	if (control->ready && control->pil && !IS_ERR(control->pil))
+ 		return 0;
+ 
+-	wcnss_pil_suspend_lock();
++	ret = wcnss_pil_suspend_lock(pm_mode);
++	if (ret)
++		return ret;
+ 	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
+ 	wcnss_disable_pc_add_req();
+ 	do {
+@@ -570,27 +587,35 @@
+ 	} while (retry++ < WCNSS_MAX_PIL_RETRY);
+ 
+ 	wcnss_disable_pc_remove_req();
+-	wcnss_pil_suspend_unlock();
++	if (pm_mode != WCNSS_PIL_PM_HELD)
++		wcnss_pil_suspend_unlock();
+ 	return ret;
+ }
+ 
+-static int wcnss_pil_put_locked(struct wcnss_pil_control *control)
++static int wcnss_pil_put_locked(struct wcnss_pil_control *control,
++				enum wcnss_pil_pm_mode pm_mode)
+ {
+ 	void *pil;
++	int ret;
+ 
+-	control->ready = false;
+ 	pil = control->pil;
+-	control->pil = NULL;
+-	if (!pil)
++	if (!pil) {
++		control->ready = false;
+ 		return 0;
++	}
+ 
+-	wcnss_pil_suspend_lock();
++	ret = wcnss_pil_suspend_lock(pm_mode);
++	if (ret)
++		return ret;
++	control->ready = false;
++	control->pil = NULL;
+ 	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
+ 	wcnss_disable_pc_add_req();
+ 	subsystem_put(pil);
+ 	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
+ 	wcnss_disable_pc_remove_req();
+-	wcnss_pil_suspend_unlock();
++	if (pm_mode != WCNSS_PIL_PM_HELD)
++		wcnss_pil_suspend_unlock();
+ 	return 0;
+ }
+ 
+@@ -633,9 +658,9 @@
+ 	}
+ 
+ 	if (requested) {
+-		ret = wcnss_pil_get_locked(control);
++		ret = wcnss_pil_get_locked(control, WCNSS_PIL_PM_TRY);
+ 	} else {
+-		ret = wcnss_pil_put_locked(control);
++		ret = wcnss_pil_put_locked(control, WCNSS_PIL_PM_TRY);
+ 	}
+ 	mutex_unlock(&control->lock);
+ 
+@@ -702,7 +727,7 @@
+ 	}
+ 
+ 	mutex_lock(&control->lock);
+-	wcnss_pil_put_locked(control);
++	wcnss_pil_put_locked(control, WCNSS_PIL_PM_WAIT);
+ 	control->initialized = false;
+ 	mutex_unlock(&control->lock);
+ 
+@@ -2675,9 +2700,14 @@
+ static DECLARE_RWSEM(wcnss_pm_sem);
+ 
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-static void wcnss_pil_suspend_lock(void)
++static int wcnss_pil_suspend_lock(enum wcnss_pil_pm_mode mode)
+ {
++	if (mode == WCNSS_PIL_PM_HELD)
++		return 0;
++	if (mode == WCNSS_PIL_PM_TRY)
++		return down_read_trylock(&wcnss_pm_sem) ? 0 : -EBUSY;
+ 	down_read(&wcnss_pm_sem);
++	return 0;
+ }
+ 
+ static void wcnss_pil_suspend_unlock(void)
+@@ -3018,7 +3048,7 @@
+ };
+ 
+ static int
+-wcnss_trigger_config(struct platform_device *pdev)
++wcnss_trigger_config(struct platform_device *pdev, bool pil_pm_held)
+ {
+ 	int ret = 0;
+ 	int rc;
+@@ -3033,6 +3063,9 @@
+ #endif
+ 	struct device_node *node = (&pdev->dev)->of_node;
+ 	int has_pronto_hw = of_property_read_bool(node, "qcom,has-pronto-hw");
++#ifndef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	(void)pil_pm_held;
++#endif
+ 
+ 	is_pronto_vadc = of_property_read_bool(node, "qcom,is-pronto-vadc");
+ 	is_pronto_v3 = of_property_read_bool(node, "qcom,is-pronto-v3");
+@@ -3050,6 +3083,7 @@
+ 	rc = wcnss_parse_voltage_regulator(&penv->wlan_config, &pdev->dev);
+ 	if (rc) {
+ 		wcnss_log(ERR, "Failed to parse voltage regulators\n");
++		ret = rc;
+ 		goto fail;
+ 	}
+ 
+@@ -3434,7 +3468,9 @@
+ 		goto fail_ioremap2;
+ 	}
+ 	mutex_lock(&pil_control->lock);
+-	ret = wcnss_pil_get_locked(pil_control);
++	ret = wcnss_pil_get_locked(pil_control,
++				  pil_pm_held ? WCNSS_PIL_PM_HELD :
++				  WCNSS_PIL_PM_TRY);
+ 	mutex_unlock(&pil_control->lock);
+ 	if (ret) {
+ #else
+@@ -3615,7 +3651,21 @@
+ 	}
+ 
+ 	wcnss_log(INFO, DEVICE " triggered by userspace\n");
+-	rc = wcnss_trigger_config(pdev);
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	rc = wcnss_pil_suspend_lock(WCNSS_PIL_PM_TRY);
++	if (rc) {
++		mutex_lock(&penv->trigger_lock);
++		penv->trigger_result = rc;
++		penv->trigger_in_progress = false;
++		complete_all(&penv->trigger_done);
++		mutex_unlock(&penv->trigger_lock);
++		return rc;
++	}
++	rc = wcnss_trigger_config(pdev, true);
++	wcnss_pil_suspend_unlock();
++#else
++	rc = wcnss_trigger_config(pdev, false);
++#endif
+ 	mutex_lock(&penv->trigger_lock);
+ 	penv->triggered = true;
+ 	penv->trigger_result = rc;
+@@ -3638,7 +3688,7 @@
+ 	if (rc) {
+ 		file->private_data = NULL;
+ 		wcnss_file_lifetime_put();
+-		return -EFAULT;
++		return (rc == -EBUSY || rc == -EAGAIN) ? rc : -EFAULT;
+ 	}
+ 	return 0;
+ }
+@@ -3650,12 +3700,17 @@
+ 
+ 	if (!penv)
+ 		return -EFAULT;
++	if (atomic_read(&wcnss_file_closing))
++		return -ENODEV;
+ 
+ 	rc = wait_event_interruptible(penv->read_wait, penv->fw_cal_rcvd
+-			> penv->user_cal_read || penv->fw_cal_available);
++			> penv->user_cal_read || penv->fw_cal_available ||
++			atomic_read(&wcnss_file_closing));
+ 
+ 	if (rc < 0)
+ 		return rc;
++	if (atomic_read(&wcnss_file_closing))
++		return -ENODEV;
+ 
+ 	mutex_lock(&penv->dev_lock);
+ 

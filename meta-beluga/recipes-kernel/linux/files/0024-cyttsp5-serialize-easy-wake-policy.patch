@@ -1,0 +1,694 @@
+From 0000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 13:25:35 -0800
+Subject: [PATCH] cyttsp5: serialize easy-wake policy transitions
+
+Serialize Beluga touch sleep policy, make regulator rollback and ownership
+ambiguity explicit, drain retained IRQ wake depth before physical transitions,
+and keep wake recovery fail-closed until a complete transaction succeeds.
+Successful gesture-1 and OPPO poweroff/easy-wake behavior remains unchanged.
+
+Upstream-Status: Inappropriate [BolideOS Beluga power policy]
+---
+
+diff --git a/drivers/input/touchscreen/cyttsp5/cyttsp5_platform.c b/drivers/input/touchscreen/cyttsp5/cyttsp5_platform.c
+--- a/drivers/input/touchscreen/cyttsp5/cyttsp5_platform.c
++++ b/drivers/input/touchscreen/cyttsp5/cyttsp5_platform.c
+@@ -29,6 +29,22 @@
+ #include "cyttsp5_regs.h"
+ #include <linux/cyttsp5_platform.h>
+ 
++#ifdef CONFIG_OPPO
++#define CY_SLEEP_OWNER_UNKNOWN (CY_SLEEP_EASYWAKEUP + 1)
++
++static void cyttsp5_set_power_mode(struct device *dev, u8 mode)
++{
++	struct cyttsp5_core_data *cd = dev_get_drvdata(dev);
++
++	if (!cd)
++		return;
++
++	mutex_lock(&cd->system_lock);
++	cd->last_sleep_mode = mode;
++	mutex_unlock(&cd->system_lock);
++}
++#endif
++
+ #ifdef CONFIG_TOUCHSCREEN_CYPRESS_CYTTSP5_PLATFORM_FW_UPGRADE
+ /* FW for Panel ID = 0x00 */
+ #include "cyttsp5_fw_pid00.h"
+@@ -242,87 +258,229 @@
+ 		struct device *dev, atomic_t *ignore_irq)
+ {
+ 	int rc;
++	int rollback_rc;
++	bool rollback_failed = false;
++	bool vdd_enabled = false;
++	bool vddio_enabled = false;
++	bool bus_pullup_enabled = false;
++	bool pinctrl_active = false;
+ 
+ 	if (pdata->vdd_reg != NULL) {
+ 		rc = regulator_enable(pdata->vdd_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD Power up fails r=%d\n", __func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		vdd_enabled = true;
+ 	}
+ 
+ 	if (pdata->vddio_reg != NULL) {
+ 		rc = regulator_enable(pdata->vddio_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD-IO Power up fails r=%d\n", __func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		vddio_enabled = true;
+ 	}
+ 
+ 	if (pdata->bus_pullup_reg != NULL) {
+ 		rc = regulator_enable(pdata->bus_pullup_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD-BUS-PULL-UP Power up fails r=%d\n", __func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		bus_pullup_enabled = true;
+ 	}
+ 
+ 	if (pdata->pinctrl != NULL) {
+ 		rc = cyttsp5_pinctrl_configure(dev, pdata->pinctrl, "pmx_ts_active");
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "cannot set ts pinctrl active state\n");
+-			return rc;
++			goto rollback;
+ 		}
++		pinctrl_active = true;
+ 	}
+ 
+ #ifdef CONFIG_OPPO
+     /* WSW.BSP.Kernel, 2020-3-15 repower and reset the TP*/
+-    cyttsp5_xres(pdata,dev);
++	rc = cyttsp5_xres(pdata,dev);
++	if (rc) {
++		dev_err(dev, "%s: touch reset fails r=%d\n", __func__, rc);
++		goto rollback;
++	}
+ #endif
+ 
++#ifdef CONFIG_OPPO
++	cyttsp5_set_power_mode(dev, CY_SLEEP_EASYWAKEUP);
++#endif
+ 	return 0;
++
++rollback:
++	if (pinctrl_active) {
++		rollback_rc = cyttsp5_pinctrl_configure(dev, pdata->pinctrl,
++				"pmx_ts_release");
++		if (rollback_rc) {
++			rollback_failed = true;
++			dev_err(dev, "cannot restore ts pinctrl release state r=%d\n",
++					rollback_rc);
++		}
++	}
++
++	if (bus_pullup_enabled) {
++		rollback_rc = regulator_disable(pdata->bus_pullup_reg);
++		if (!rollback_rc)
++			bus_pullup_enabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD-BUS-PULL-UP rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++	if (vddio_enabled) {
++		rollback_rc = regulator_disable(pdata->vddio_reg);
++		if (!rollback_rc)
++			vddio_enabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD-IO rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++	if (vdd_enabled) {
++		rollback_rc = regulator_disable(pdata->vdd_reg);
++		if (!rollback_rc)
++			vdd_enabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++#ifdef CONFIG_OPPO
++	if (rollback_failed)
++		cyttsp5_set_power_mode(dev, CY_SLEEP_OWNER_UNKNOWN);
++	else
++		cyttsp5_set_power_mode(dev,
++				vdd_enabled || vddio_enabled ||
++				bus_pullup_enabled ?
++				CY_SLEEP_EASYWAKEUP : CY_SLEEP_PWD);
++#endif
++	return rollback_failed ? -EOWNERDEAD : rc;
+ }
+ 
+ static int cyttsp5_sleep(struct cyttsp5_core_platform_data *pdata,
+ 		struct device *dev, atomic_t *ignore_irq)
+ {
+ 	int rc;
++	int rollback_rc;
++	bool rollback_failed = false;
++	bool pinctrl_released = false;
++	bool vddio_disabled = false;
++	bool vdd_disabled = false;
++	bool bus_pullup_disabled = false;
+ 
+ 	if (pdata->pinctrl != NULL) {
+ 		rc = cyttsp5_pinctrl_configure(dev, pdata->pinctrl, "pmx_ts_release");
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "cannot set ts pinctrl sleep state\n");
+ 			return rc;
+ 		}
++		pinctrl_released = true;
+ 	}
+ 
+ 	if (pdata->vddio_reg != NULL) {
+ 		rc = regulator_disable(pdata->vddio_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD-IO Power down fails r=%d\n",
+ 						__func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		vddio_disabled = true;
+ 	}
+ 
+ 	if (pdata->vdd_reg != NULL) {
+ 		rc = regulator_disable(pdata->vdd_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD Power down fails r=%d\n",
+ 						__func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		vdd_disabled = true;
+ 	}
+ 
+ 	if (pdata->bus_pullup_reg != NULL) {
+ 		rc = regulator_disable(pdata->bus_pullup_reg);
+-		if (rc < 0) {
++		if (rc) {
+ 			dev_err(dev, "%s: VDD-BUS-PULL-UP Power down fails r=%d\n", __func__, rc);
+-			return rc;
++			goto rollback;
+ 		}
++		bus_pullup_disabled = true;
+ 	}
+ 
++#ifdef CONFIG_OPPO
++	cyttsp5_set_power_mode(dev, CY_SLEEP_PWD);
++#endif
+ 	return 0;
++
++rollback:
++	if (bus_pullup_disabled) {
++		rollback_rc = regulator_enable(pdata->bus_pullup_reg);
++		if (!rollback_rc)
++			bus_pullup_disabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD-BUS-PULL-UP rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++	if (vdd_disabled) {
++		rollback_rc = regulator_enable(pdata->vdd_reg);
++		if (!rollback_rc)
++			vdd_disabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++	if (vddio_disabled) {
++		rollback_rc = regulator_enable(pdata->vddio_reg);
++		if (!rollback_rc)
++			vddio_disabled = false;
++		else {
++			rollback_failed = true;
++			dev_err(dev, "%s: VDD-IO rollback fails r=%d\n",
++					__func__, rollback_rc);
++		}
++	}
++
++	if (pinctrl_released) {
++		rollback_rc = cyttsp5_pinctrl_configure(dev, pdata->pinctrl,
++				"pmx_ts_active");
++		if (rollback_rc) {
++			rollback_failed = true;
++			dev_err(dev, "cannot restore ts pinctrl active state r=%d\n",
++					rollback_rc);
++		}
++	}
++
++#ifdef CONFIG_OPPO
++	if (rollback_failed)
++		cyttsp5_set_power_mode(dev, CY_SLEEP_OWNER_UNKNOWN);
++	else
++		cyttsp5_set_power_mode(dev,
++				(pdata->vdd_reg && !vdd_disabled) ||
++				(pdata->vddio_reg && !vddio_disabled) ||
++				(pdata->bus_pullup_reg &&
++				 !bus_pullup_disabled) ?
++				CY_SLEEP_EASYWAKEUP : CY_SLEEP_PWD);
++#endif
++	return rollback_failed ? -EOWNERDEAD : rc;
+ }
+ 
+ int cyttsp5_power(struct cyttsp5_core_platform_data *pdata,
+diff --git a/drivers/input/touchscreen/cyttsp5/cyttsp5_core.c b/drivers/input/touchscreen/cyttsp5/cyttsp5_core.c
+--- a/drivers/input/touchscreen/cyttsp5/cyttsp5_core.c
++++ b/drivers/input/touchscreen/cyttsp5/cyttsp5_core.c
+@@ -39,6 +39,10 @@
+ 
+ #define CY_CORE_STARTUP_RETRY_COUNT		3
+ 
++#ifdef CONFIG_OPPO
++#define CY_SLEEP_OWNER_UNKNOWN (CY_SLEEP_EASYWAKEUP + 1)
++#endif
++
+ MODULE_FIRMWARE(CY_FW_FILE_NAME);
+ 
+ static const char *cy_driver_core_name = CYTTSP5_CORE_NAME;
+@@ -3597,14 +3601,15 @@
+ 	return 0;
+ }
+ 
+-static int cyttsp5_put_device_into_sleep_(struct cyttsp5_core_data *cd)
++static int cyttsp5_put_device_into_sleep_(struct cyttsp5_core_data *cd,
++		bool easy_wakeup_enable)
+ {
+ 	int rc;
+ 	int flag;
+ 
+ 	flag = IS_DEEP_SLEEP_CONFIGURED(cd->easy_wakeup_gesture);
+ #ifdef CONFIG_OPPO
+-	flag |= !cd->easy_wakeup_enable;
++	flag |= !easy_wakeup_enable;
+ #endif
+ 	if (flag)
+ 		rc = cyttsp5_put_device_into_deep_sleep_(cd);
+@@ -3616,30 +3621,73 @@
+ 	return rc;
+ }
+ 
++static int cyttsp5_drain_irq_wake_(struct cyttsp5_core_data *cd)
++{
++	int rc = 0;
++
++	if (cd->irq_wake) {
++		rc = disable_irq_wake(cd->irq);
++		if (!rc)
++			cd->irq_wake = false;
++		else
++			dev_err(cd->dev, "%s: disable IRQ wake failed r=%d\n",
++					__func__, rc);
++	}
++
++	return rc;
++}
++
++#ifdef CONFIG_OPPO
++static void cyttsp5_set_power_ownership_unknown_(
++		struct cyttsp5_core_data *cd)
++{
++	mutex_lock(&cd->system_lock);
++	cd->last_sleep_mode = CY_SLEEP_OWNER_UNKNOWN;
++	mutex_unlock(&cd->system_lock);
++}
++#endif
++
+ static int cyttsp5_core_poweroff_device_(struct cyttsp5_core_data *cd)
+ {
+ 	int rc;
++	bool irq_disabled = false;
++
++	rc = cyttsp5_drain_irq_wake_(cd);
++	if (rc)
++		return rc;
+ 
+ 	if (cd->irq_enabled) {
+ 		cd->irq_enabled = false;
+ 		disable_irq_nosync(cd->irq);
++		irq_disabled = true;
+ 	}
+ 
+         dev_info(cd->dev, "%s: Enter!\n", __func__);
+ 	rc = cd->cpdata->power(cd->cpdata, 0, cd->dev, 0);
+-	if (rc < 0)
++	if (rc) {
++		if (irq_disabled) {
++			cd->irq_enabled = true;
++			enable_irq(cd->irq);
++		}
+ 		dev_err(cd->dev, "%s: HW Power down fails r=%d\n",
+ 				__func__, rc);
++#ifdef CONFIG_OPPO
++		if (rc == -EOWNERDEAD)
++			cyttsp5_set_power_ownership_unknown_(cd);
++#endif
++	}
+ 	return rc;
+ }
+ 
+ static int cyttsp5_core_sleep_(struct cyttsp5_core_data *cd)
+ {
+ 	int rc;
++	bool easy_wakeup_enable;
+ 
+ 	mutex_lock(&cd->system_lock);
+ 	if (cd->sleep_state == SS_SLEEP_OFF) {
+ 		cd->sleep_state = SS_SLEEPING;
++		easy_wakeup_enable = !!cd->easy_wakeup_enable;
+ 	} else {
+ 		mutex_unlock(&cd->system_lock);
+ 		return 1;
+@@ -3672,21 +3720,43 @@
+ 	cyttsp5_stop_wd_timer(cd);
+ #endif
+ 
+-	if ((cd->cpdata->flags & CY_CORE_FLAG_POWEROFF_ON_SLEEP) && (!cd->easy_wakeup_enable)){
++	if ((cd->cpdata->flags & CY_CORE_FLAG_POWEROFF_ON_SLEEP) &&
++			(!easy_wakeup_enable)) {
+ 		rc = cyttsp5_core_poweroff_device_(cd);
++		if (rc) {
++			mutex_lock(&cd->system_lock);
++			cd->sleep_state = rc == -EOWNERDEAD ?
++				SS_SLEEP_ON : SS_SLEEP_OFF;
++			mutex_unlock(&cd->system_lock);
++			return rc;
++		}
+ #ifdef CONFIG_OPPO
+         /* WSW.BSP.Kernel, 2019-12-23 save last sleep mode*/
+         cd->last_sleep_mode = CY_SLEEP_PWD;
+ #endif
+     }
+ 	else {
+-		rc = cyttsp5_put_device_into_sleep_(cd);
+ #ifdef CONFIG_OPPO
+-        /* WSW.BSP.Kernel, 2019-12-23 save last sleep mode*/
+         if (!cd->irq_wake){
+-            cd->irq_wake = 1;
+-            enable_irq_wake(cd->irq);
++            rc = enable_irq_wake(cd->irq);
++            if (rc) {
++                dev_err(cd->dev, "%s: enable IRQ wake failed r=%d\n",
++                        __func__, rc);
++                mutex_lock(&cd->system_lock);
++                cd->sleep_state = SS_SLEEP_OFF;
++                mutex_unlock(&cd->system_lock);
++                return rc;
++            }
++            cd->irq_wake = true;
+         }
++#endif
++		rc = cyttsp5_put_device_into_sleep_(cd, easy_wakeup_enable);
++		if (rc)
++			dev_err(cd->dev,
++				"%s: controller sleep returned r=%d; retaining wakeable sleeping state\n",
++				__func__, rc);
++#ifdef CONFIG_OPPO
++        /* WSW.BSP.Kernel, 2019-12-23 save last sleep mode*/
+         cd->last_sleep_mode = CY_SLEEP_EASYWAKEUP;
+ #endif
+     }
+@@ -4501,10 +4571,20 @@
+ {
+ 	struct device *dev = cd->dev;
+ 	int rc;
++	int rollback_rc;
++	bool irq_enabled = cd->irq_enabled;
++
++	rc = cyttsp5_drain_irq_wake_(cd);
++	if (rc)
++		goto exit;
+ 
+ 	rc = cd->cpdata->power(cd->cpdata, 1, dev, 0);
+-	if (rc < 0) {
++	if (rc) {
+ 		dev_err(dev, "%s: HW Power up fails r=%d\n", __func__, rc);
++#ifdef CONFIG_OPPO
++		if (rc == -EOWNERDEAD)
++			cyttsp5_set_power_ownership_unknown_(cd);
++#endif
+ 		goto exit;
+ 	}
+ 
+@@ -4514,6 +4594,22 @@
+ 	}
+ 
+ 	rc = _fast_startup(cd);
++	if (rc && !irq_enabled) {
++		cd->irq_enabled = false;
++		disable_irq_nosync(cd->irq);
++	}
++	if (rc) {
++		rollback_rc = cd->cpdata->power(cd->cpdata, 0, cd->dev, 0);
++		if (rollback_rc) {
++			dev_err(dev,
++				"%s: startup r=%d and poweroff rollback r=%d\n",
++				__func__, rc, rollback_rc);
++#ifdef CONFIG_OPPO
++			cyttsp5_set_power_ownership_unknown_(cd);
++#endif
++			rc = -EOWNERDEAD;
++		}
++	}
+ exit:
+ 	return rc;
+ }
+@@ -4521,33 +4617,45 @@
+ static int cyttsp5_core_wake_(struct cyttsp5_core_data *cd)
+ {
+ 	int rc;
++	u8 power_mode;
+ 
+ 	mutex_lock(&cd->system_lock);
++	power_mode = cd->last_sleep_mode;
++#ifdef CONFIG_OPPO
++	if (power_mode == CY_SLEEP_OWNER_UNKNOWN) {
++		mutex_unlock(&cd->system_lock);
++		return -EOWNERDEAD;
++	}
++#endif
+ 	if (cd->sleep_state == SS_SLEEP_ON) {
+ 		cd->sleep_state = SS_WAKING;
+ 	} else {
+ 		mutex_unlock(&cd->system_lock);
+-		return 1;
++		rc = cyttsp5_drain_irq_wake_(cd);
++		return rc ? rc : 1;
+ 	}
+ 	mutex_unlock(&cd->system_lock);
+ 
+     /* WSW.BSP.Kernel, 2019-12-23 decide the sleep mode depend on the last sleep mode*/
+-	if ((cd->cpdata->flags & CY_CORE_FLAG_POWEROFF_ON_SLEEP)  && (cd->last_sleep_mode == CY_SLEEP_PWD))
++	if ((cd->cpdata->flags & CY_CORE_FLAG_POWEROFF_ON_SLEEP) &&
++			(power_mode == CY_SLEEP_PWD))
+ 		rc = cyttsp5_core_poweron_device_(cd);
+ 	else {
+-        if (cd->irq_wake){
+-            cd->irq_wake = 0;
+-            disable_irq_wake(cd->irq);
+-        }
+-        rc = cyttsp5_core_wake_device_(cd);
+-    }
++		rc = cyttsp5_drain_irq_wake_(cd);
++		if (!rc)
++			rc = cyttsp5_core_wake_device_(cd);
++	}
+ 
+ 	mutex_lock(&cd->system_lock);
+-	cd->sleep_state = SS_SLEEP_OFF;
++	if (rc)
++		cd->sleep_state = SS_SLEEP_ON;
++	else
++		cd->sleep_state = SS_SLEEP_OFF;
+ 	mutex_unlock(&cd->system_lock);
+ 
+ #ifdef CONFIG_TOUCHSCREEN_CYPRESS_CYTTSP5_WATCHDOG_TIMER
+-	cyttsp5_start_wd_timer(cd);
++	if (!rc)
++		cyttsp5_start_wd_timer(cd);
+ #endif
+ 	return rc;
+ }
+@@ -4883,9 +4991,6 @@
+ 	cyttsp5_core_sleep(cd);
+ 
+ 	flag = IS_DEEP_SLEEP_CONFIGURED(cd->easy_wakeup_gesture);
+-#ifdef CONFIG_OPPO
+-	flag |= !cd->easy_wakeup_enable;
+-#endif
+ 	if (flag)
+ 		return 0;
+ 
+@@ -4915,9 +5020,6 @@
+ 	int flag;
+ 
+ 	flag = IS_DEEP_SLEEP_CONFIGURED(cd->easy_wakeup_gesture);
+-#ifdef CONFIG_OPPO
+-	flag |= !cd->easy_wakeup_enable;
+-#endif
+ 	if (flag)
+ 		goto exit;
+ 
+@@ -5619,12 +5721,21 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	dev_info(dev, "%s: value %lu\n", __func__, value);
++	if (value > 1)
++		return -EINVAL;
+ 
+ 	mutex_lock(&cd->system_lock);
+-	cd->easy_wakeup_enable = !!value;
++	if (cd->sleep_state != SS_SLEEP_OFF)
++		ret = -EBUSY;
++	else
++		cd->easy_wakeup_enable = !!value;
+ 	mutex_unlock(&cd->system_lock);
+ 
++	if (ret)
++		return ret;
++
++	dev_info(dev, "%s: value %lu\n", __func__, value);
++
+ 	return size;
+ }
+ 
+@@ -6183,6 +6294,9 @@
+ 	struct fb_event *evdata = data;
+ 	int *blank;
+ 	int rc;
++	int fallback_rc;
++	bool power_owned;
++	u8 power_mode;
+ 
+ 	if (event != FB_EVENT_BLANK || !evdata)
+ 		goto exit;
+@@ -6194,12 +6308,55 @@
+ 		if (cd->fb_state != FB_ON) {
+ #ifdef CONFIG_OPPO
+             rc = cyttsp5_core_wake(cd);
+-            if (rc < 0){
+-				dev_err(cd->dev, "%s: Error on wake\n", __func__);
++            if (rc == -EOWNERDEAD) {
++				dev_err(cd->dev,
++					"%s: touch power ownership unknown, refusing fallback\n",
++					__func__);
++				goto exit;
++			} else if (rc < 0) {
++				dev_err(cd->dev, "%s: Error on wake\n", __func__, rc);
+ 				/* WSW.BSP.Kernel.tp, 2020-05-25 poweroff to poweron when wake error*/
+-				cyttsp5_core_poweroff_device_(cd);
+-				mdelay(20);
+-				cyttsp5_core_poweron_device_(cd);
++				mutex_lock(&cd->system_lock);
++				power_mode = cd->last_sleep_mode;
++				mutex_unlock(&cd->system_lock);
++				if (power_mode == CY_SLEEP_OWNER_UNKNOWN) {
++					dev_err(cd->dev,
++						"%s: fallback power ownership unknown\n",
++						__func__);
++					goto exit;
++				}
++				power_owned = power_mode != CY_SLEEP_PWD;
++				if (power_owned) {
++					fallback_rc = cyttsp5_core_poweroff_device_(cd);
++					if (fallback_rc) {
++						dev_err(cd->dev,
++							"%s: fallback poweroff failed r=%d\n",
++							__func__, fallback_rc);
++						goto exit;
++					}
++					mdelay(20);
++					mutex_lock(&cd->system_lock);
++					cd->last_sleep_mode = CY_SLEEP_PWD;
++					mutex_unlock(&cd->system_lock);
++				}
++				fallback_rc = cyttsp5_core_poweron_device_(cd);
++				if (fallback_rc == -EOWNERDEAD) {
++					dev_err(cd->dev,
++						"%s: fallback power ownership unknown\n",
++						__func__);
++					goto exit;
++				} else if (fallback_rc) {
++					dev_err(cd->dev,
++						"%s: fallback poweron failed r=%d\n",
++						__func__, fallback_rc);
++					goto exit;
++				}
++				mutex_lock(&cd->system_lock);
++				cd->sleep_state = SS_SLEEP_OFF;
++				mutex_unlock(&cd->system_lock);
++#ifdef CONFIG_TOUCHSCREEN_CYPRESS_CYTTSP5_WATCHDOG_TIMER
++				cyttsp5_start_wd_timer(cd);
++#endif
+             }
+ #endif
+ 			call_atten_cb(cd, CY_ATTEN_RESUME, 0);
+@@ -6359,11 +6516,11 @@
+ 	cd->panel_id = PANEL_ID_NOT_ENABLED;
+ 
+ 	/* Set default vaule easy_wakeup */
+-	cd->easy_wakeup_enable = 1;
++	cd->easy_wakeup_enable = 0;
+ 	cd->large_tp_enable = 1;
+ #ifdef CONFIG_OPPO
+ 	/* WSW.BSP.Kernel, 2019-12-23 save last sleep mode*/
+-	cd->last_sleep_mode = CY_SLEEP_PWD;
++	cd->last_sleep_mode = CY_SLEEP_EASYWAKEUP;
+ 	cd->irq_wake = 0;
+ 	/* WSW.BSP.Kernel, 2019-12-27 add always active mode*/
+ 	cd->always_active_mode = SS_ALWAYS_ACTIVE_DIS;
+@@ -6531,6 +6688,7 @@
+ int cyttsp5_release(struct cyttsp5_core_data *cd)
+ {
+ 	struct device *dev = cd->dev;
++	int wake_rc;
+ 
+ 	/* Release successfully probed modules */
+ 	cyttsp5_release_modules(cd);
+@@ -6574,6 +6732,14 @@
+ 	mutex_unlock(&cd->tthe_lock);
+ 	debugfs_remove(cd->tthe_debugfs);
+ #endif
++	wake_rc = cyttsp5_drain_irq_wake_(cd);
++	if (wake_rc)
++		wake_rc = cyttsp5_drain_irq_wake_(cd);
++	if (wake_rc) {
++		dev_err(cd->dev, "%s: teardown retained IRQ wake r=%d\n",
++				__func__, wake_rc);
++		return wake_rc;
++	}
+ 	remove_sysfs_interfaces(dev);
+ 	free_irq(cd->irq, cd);
+ 	if (cd->cpdata->init)

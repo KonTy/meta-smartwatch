@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 08:10:00 -0800
+Subject: [PATCH] wcnss: make PIL control device-owned
+
+Keep the userspace PIL release handle attached to the WCNSS platform device,
+serialize it with suspend and PM-QoS state, and release the sole reference
+through the same helper used by initial acquisition and later reacquisition.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+
+--- a/drivers/soc/qcom/wcnss/wcnss_wlan.c
++++ b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+@@ -364,7 +364,9 @@
+ 
+ static struct {
+ 	struct platform_device *pdev;
++#ifndef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ 	void		*pil;
++#endif
+ 	struct resource	*mmio_res;
+ 	struct resource	*tx_irq_res;
+ 	struct resource	*rx_irq_res;
+@@ -426,11 +428,6 @@
+ 	/* dev control lock */
+ 	struct mutex ctrl_lock;
+ 	wait_queue_head_t read_wait;
+-#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-	struct mutex pil_lock;
+-	bool pil_control_initialized;
+-	bool pil_control_ready;
+-#endif
+ 	struct qpnp_adc_tm_btm_param vbat_monitor_params;
+ 	struct qpnp_adc_tm_chip *adc_tm_dev;
+ 	struct qpnp_vadc_chip *vadc_dev;
+@@ -461,6 +458,26 @@
+ 
+ static void *wcnss_ipc_log;
+ 
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++struct wcnss_pil_control {
++	struct kobject kobj;
++	struct platform_device *pdev;
++	void *pil;
++	struct mutex lock;
++	bool initialized;
++	bool ready;
++	bool added;
++	bool published;
++	bool closing;
++};
++
++void wcnss_disable_pc_remove_req(void);
++void wcnss_disable_pc_add_req(void);
++static void wcnss_pil_suspend_lock(void);
++static void wcnss_pil_suspend_unlock(void);
++
++#endif
++
+ #define IPC_NUM_LOG_PAGES	12
+ #define wcnss_ipc_log_string(_x...) do {		\
+ 	if (wcnss_ipc_log)				\
+@@ -468,56 +485,84 @@
+ 	} while (0)
+ 
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-static struct kobject *boot_wcnss_obj;
++static void wcnss_pil_control_release(struct kobject *kobj)
++{
++	struct wcnss_pil_control *control =
++		container_of(kobj, struct wcnss_pil_control, kobj);
++
++	if (control->pdev)
++		put_device(&control->pdev->dev);
++	kfree(control);
++}
++
++static struct kobj_type wcnss_pil_control_ktype = {
++	.sysfs_ops = &kobj_sysfs_ops,
++	.release = wcnss_pil_control_release,
++};
+ 
+-static int wcnss_pil_get(void)
++static int wcnss_pil_get_locked(struct wcnss_pil_control *control)
+ {
+ 	void *pil = NULL;
+ 	int retry = 0;
+ 	int ret = -EIO;
+ 
++	if (control->ready && control->pil && !IS_ERR(control->pil))
++		return 0;
++
++	wcnss_pil_suspend_lock();
++	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
++	wcnss_disable_pc_add_req();
+ 	do {
+ 		pil = subsystem_get(WCNSS_PIL_DEVICE);
+ 		if (!IS_ERR_OR_NULL(pil)) {
+-			penv->pil = pil;
+-			return 0;
++			control->pil = pil;
++			control->ready = true;
++			ret = 0;
++			break;
+ 		}
+ 
+ 		ret = IS_ERR(pil) ? PTR_ERR(pil) : -ENODEV;
+ 	} while (retry++ < WCNSS_MAX_PIL_RETRY);
+ 
++	wcnss_disable_pc_remove_req();
++	wcnss_pil_suspend_unlock();
+ 	return ret;
+ }
+ 
+-static int wcnss_pil_put(void)
++static int wcnss_pil_put_locked(struct wcnss_pil_control *control)
+ {
+-	if (!penv)
+-		return -ENODEV;
++	void *pil;
+ 
+-	penv->pil_control_ready = false;
+-	if (!penv->pil)
++	control->ready = false;
++	pil = control->pil;
++	control->pil = NULL;
++	if (!pil)
+ 		return 0;
+ 
+-	subsystem_put(penv->pil);
+-	penv->pil = NULL;
++	wcnss_pil_suspend_lock();
++	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
++	wcnss_disable_pc_add_req();
++	subsystem_put(pil);
++	cancel_delayed_work_sync(&penv->wcnss_pm_qos_del_req);
++	wcnss_disable_pc_remove_req();
++	wcnss_pil_suspend_unlock();
+ 	return 0;
+ }
+ 
+ static ssize_t wcnss_pil_show(struct kobject *kobj,
+ 			      struct kobj_attribute *attr, char *buf)
+ {
+-	int active;
+-
+-	if (!penv)
+-		return -ENODEV;
+-
+-	mutex_lock(&penv->pil_lock);
+-	if (!penv->pil_control_initialized) {
+-		mutex_unlock(&penv->pil_lock);
++	struct wcnss_pil_control *control =
++		container_of(kobj, struct wcnss_pil_control, kobj);
++	bool active;
++
++	mutex_lock(&control->lock);
++	if (!control->initialized || control->closing) {
++		mutex_unlock(&control->lock);
+ 		return -EAGAIN;
+ 	}
+-	active = penv->pil_control_ready && penv->pil && !IS_ERR(penv->pil);
+-	mutex_unlock(&penv->pil_lock);
++	active = control->ready && control->pil && !IS_ERR(control->pil);
++	mutex_unlock(&control->lock);
+ 
+ 	return scnprintf(buf, PAGE_SIZE, "%d\n", active);
+ }
+@@ -526,6 +571,8 @@
+ 			       struct kobj_attribute *attr, const char *buf,
+ 			       size_t count)
+ {
++	struct wcnss_pil_control *control =
++		container_of(kobj, struct wcnss_pil_control, kobj);
+ 	int requested;
+ 	int ret;
+ 
+@@ -533,30 +580,19 @@
+ 		return -EINVAL;
+ 	if (requested != 0 && requested != 1)
+ 		return -EINVAL;
+-	if (!penv)
+-		return -ENODEV;
+ 
+-	mutex_lock(&penv->pil_lock);
+-	if (!penv->pil_control_initialized) {
+-		mutex_unlock(&penv->pil_lock);
++	mutex_lock(&control->lock);
++	if (!control->initialized || control->closing) {
++		mutex_unlock(&control->lock);
+ 		return -EAGAIN;
+ 	}
+ 
+ 	if (requested) {
+-		if (penv->pil_control_ready && penv->pil && !IS_ERR(penv->pil)) {
+-			ret = 0;
+-		} else {
+-			ret = wcnss_pil_get();
+-			if (!ret)
+-				penv->pil_control_ready = true;
+-		}
++		ret = wcnss_pil_get_locked(control);
+ 	} else {
+-		if (penv->pil_control_ready)
+-			ret = wcnss_pil_put();
+-		else
+-			ret = 0;
++		ret = wcnss_pil_put_locked(control);
+ 	}
+-	mutex_unlock(&penv->pil_lock);
++	mutex_unlock(&control->lock);
+ 
+ 	return ret ? ret : count;
+ }
+@@ -564,29 +600,70 @@
+ static struct kobj_attribute wcnss_pil_attribute =
+ 	__ATTR(boot, 0644, wcnss_pil_show, wcnss_pil_store);
+ 
+-static int wcnss_pil_control_init(void)
++static struct wcnss_pil_control *
++wcnss_pil_control_create(struct platform_device *pdev)
++{
++	struct wcnss_pil_control *control;
++
++	control = kzalloc(sizeof(*control), GFP_KERNEL);
++	if (!control)
++		return NULL;
++
++	control->pdev = pdev;
++	mutex_init(&control->lock);
++	kobject_init(&control->kobj, &wcnss_pil_control_ktype);
++	get_device(&pdev->dev);
++	platform_set_drvdata(pdev, control);
++	return control;
++}
++
++static void wcnss_pil_control_publish(struct wcnss_pil_control *control)
+ {
+ 	int ret;
+ 
+-	boot_wcnss_obj = kobject_create_and_add("boot_wcnss", kernel_kobj);
+-	if (!boot_wcnss_obj)
+-		return -ENOMEM;
++	ret = kobject_add(&control->kobj, kernel_kobj, "boot_wcnss");
++	if (ret) {
++		wcnss_log(WARN, "WCNSS PIL control unavailable: %d\n", ret);
++		return;
++	}
++	control->added = true;
+ 
+-	ret = sysfs_create_file(boot_wcnss_obj, &wcnss_pil_attribute.attr);
++	ret = sysfs_create_file(&control->kobj, &wcnss_pil_attribute.attr);
+ 	if (ret) {
+-		kobject_put(boot_wcnss_obj);
+-		boot_wcnss_obj = NULL;
++		wcnss_log(WARN, "WCNSS PIL control file unavailable: %d\n", ret);
++		kobject_del(&control->kobj);
++		control->added = false;
++		return;
+ 	}
+-	return ret;
++	control->published = true;
+ }
+ 
+-static void wcnss_pil_control_exit(void)
++static void wcnss_pil_control_destroy(struct wcnss_pil_control *control)
+ {
+-	if (boot_wcnss_obj) {
+-		sysfs_remove_file(boot_wcnss_obj, &wcnss_pil_attribute.attr);
+-		kobject_put(boot_wcnss_obj);
+-		boot_wcnss_obj = NULL;
++	if (!control)
++		return;
++
++	mutex_lock(&control->lock);
++	control->closing = true;
++	mutex_unlock(&control->lock);
++
++	if (control->published) {
++		sysfs_remove_file(&control->kobj, &wcnss_pil_attribute.attr);
++		control->published = false;
++	}
++	if (control->added) {
++		kobject_del(&control->kobj);
++		control->added = false;
+ 	}
++
++	mutex_lock(&control->lock);
++	wcnss_pil_put_locked(control);
++	control->initialized = false;
++	mutex_unlock(&control->lock);
++
++	if (control->pdev)
++		platform_set_drvdata(control->pdev, NULL);
++	kobject_put(&control->kobj);
+ }
+ #endif
+ 
+@@ -2552,6 +2629,18 @@
+ 
+ static DECLARE_RWSEM(wcnss_pm_sem);
+ 
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++static void wcnss_pil_suspend_lock(void)
++{
++	down_read(&wcnss_pm_sem);
++}
++
++static void wcnss_pil_suspend_unlock(void)
++{
++	up_read(&wcnss_pm_sem);
++}
++#endif
++
+ static void wcnss_nvbin_dnld(void)
+ {
+ 	int ret = 0;
+@@ -2873,7 +2962,11 @@
+ 	struct resource *res;
+ 	int is_pronto_vadc;
+ 	int is_pronto_v3;
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	struct wcnss_pil_control *pil_control;
++#else
+ 	int pil_retry = 0;
++#endif
+ 	struct device_node *node = (&pdev->dev)->of_node;
+ 	int has_pronto_hw = of_property_read_bool(node, "qcom,has-pronto-hw");
+ 
+@@ -3270,6 +3363,17 @@
+ 		}
+ 	}
+ 
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	pil_control = platform_get_drvdata(pdev);
++	if (!pil_control) {
++		ret = -ENODEV;
++		goto fail_ioremap2;
++	}
++	mutex_lock(&pil_control->lock);
++	ret = wcnss_pil_get_locked(pil_control);
++	mutex_unlock(&pil_control->lock);
++	if (ret) {
++#else
+ 	do {
+ 		/* trigger initialization of the WCNSS */
+ 		penv->pil = subsystem_get(WCNSS_PIL_DEVICE);
+@@ -3282,21 +3386,27 @@
+ 	} while (pil_retry++ < WCNSS_MAX_PIL_RETRY && IS_ERR(penv->pil));
+ 
+ 	if (IS_ERR(penv->pil)) {
++#endif
++		wcnss_log(ERR, "Peripheral Loader failed on WCNSS.\n");
++		wcnss_pronto_log_debug_regs();
+ 		wcnss_reset_fiq(false);
+ 		if (penv->wcnss_notif_hdle)
+ 			subsys_notif_unregister_notifier(penv->wcnss_notif_hdle,
+ 							 &wnb);
++#ifndef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ 		penv->pil = NULL;
++#endif
+ 		goto fail_ioremap2;
+ 	}
+-	/* Remove pm_qos request */
+-	wcnss_disable_pc_remove_req();
+ 
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-	mutex_lock(&penv->pil_lock);
+-	penv->pil_control_initialized = true;
+-	penv->pil_control_ready = true;
+-	mutex_unlock(&penv->pil_lock);
++	mutex_lock(&pil_control->lock);
++	pil_control->initialized = true;
++	mutex_unlock(&pil_control->lock);
++	wcnss_pil_control_publish(pil_control);
++#else
++	/* Remove pm_qos request */
++	wcnss_disable_pc_remove_req();
+ #endif
+ 
+ 	return 0;
+@@ -3702,6 +3812,7 @@
+ 		devm_kzalloc(&pdev->dev, MAX_CALIBRATED_DATA_SIZE, GFP_KERNEL);
+ 	if (!penv->user_cal_data) {
+ 		wcnss_log(ERR, "Failed to alloc memory for cal data.\n");
++		penv = NULL;
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -3715,17 +3826,17 @@
+ 	/* register wcnss event notification */
+ 	penv->wcnss_notif_hdle = subsys_notif_register_notifier("wcnss", &wnb);
+ 	if (IS_ERR(penv->wcnss_notif_hdle)) {
++		ret = PTR_ERR(penv->wcnss_notif_hdle);
+ 		wcnss_log(ERR, "register event notification failed!\n");
+-		return PTR_ERR(penv->wcnss_notif_hdle);
++		wcnss_remove_sysfs(&pdev->dev);
++		penv = NULL;
++		return ret;
+ 	}
+ 
+ 	mutex_init(&penv->dev_lock);
+ 	mutex_init(&penv->ctrl_lock);
+ 	mutex_init(&penv->vbat_monitor_mutex);
+ 	mutex_init(&penv->pm_qos_mutex);
+-#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-	mutex_init(&penv->pil_lock);
+-#endif
+ 	init_waitqueue_head(&penv->read_wait);
+ 
+ 	penv->user_cal_rcvd = 0;
+@@ -3743,12 +3854,41 @@
+ 	 */
+ 	wcnss_log(INFO, DEVICE " probed in built-in mode\n");
+ 
+-	return wcnss_cdev_register(pdev);
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	if (!wcnss_pil_control_create(pdev)) {
++		ret = -ENOMEM;
++		goto err_control;
++	}
++#endif
++
++	ret = wcnss_cdev_register(pdev);
++	if (!ret)
++		return 0;
++
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	wcnss_pil_control_destroy(platform_get_drvdata(pdev));
++err_control:
++#endif
++	if (penv->wcnss_notif_hdle)
++		subsys_notif_unregister_notifier(penv->wcnss_notif_hdle, &wnb);
++	wcnss_remove_sysfs(&pdev->dev);
++	penv = NULL;
++	return ret;
+ }
+ 
+ static int
+ wcnss_wlan_remove(struct platform_device *pdev)
+ {
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	wcnss_pil_control_destroy(platform_get_drvdata(pdev));
++#else
++	if (penv && penv->pil) {
++		subsystem_put(penv->pil);
++		penv->pil = NULL;
++	}
++#endif
++	if (!penv)
++		return 0;
+ 	if (penv->wcnss_notif_hdle)
+ 		subsys_notif_unregister_notifier(penv->wcnss_notif_hdle, &wnb);
+ 	wcnss_cdev_unregister(pdev);
+@@ -3786,41 +3926,41 @@
+ 
+ static int __init wcnss_wlan_init(void)
+ {
++	int ret;
+ 
+ 	wcnss_ipc_log = ipc_log_context_create(IPC_NUM_LOG_PAGES, "wcnss", 0);
+ 	if (!wcnss_ipc_log)
+ 		wcnss_log(ERR, "Unable to create log context\n");
+ 
+-#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-	if (wcnss_pil_control_init()) {
+-		ipc_log_context_destroy(wcnss_ipc_log);
+-		return -ENODEV;
+-	}
+-#endif
+-
+-	platform_driver_register(&wcnss_wlan_driver);
+-	platform_driver_register(&wcnss_wlan_ctrl_driver);
+-	platform_driver_register(&wcnss_ctrl_driver);
++	ret = platform_driver_register(&wcnss_wlan_driver);
++	if (ret)
++		goto err_ipc_log;
++	ret = platform_driver_register(&wcnss_wlan_ctrl_driver);
++	if (ret)
++		goto err_wlan_driver;
++	ret = platform_driver_register(&wcnss_ctrl_driver);
++	if (ret)
++		goto err_wlan_ctrl_driver;
+ 	register_pm_notifier(&wcnss_pm_notifier);
+ 
+ 	return 0;
++
++err_wlan_ctrl_driver:
++	platform_driver_unregister(&wcnss_wlan_ctrl_driver);
++err_wlan_driver:
++	platform_driver_unregister(&wcnss_wlan_driver);
++err_ipc_log:
++	ipc_log_context_destroy(wcnss_ipc_log);
++	wcnss_ipc_log = NULL;
++	return ret;
+ }
+ 
+ static void __exit wcnss_wlan_exit(void)
+ {
+-	if (penv) {
+-		if (penv->pil)
+-			subsystem_put(penv->pil);
+-		penv = NULL;
+-	}
+-
+ 	unregister_pm_notifier(&wcnss_pm_notifier);
+ 	platform_driver_unregister(&wcnss_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_driver);
+-#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+-	wcnss_pil_control_exit();
+-#endif
+ 	ipc_log_context_destroy(wcnss_ipc_log);
+ 	wcnss_ipc_log = NULL;
+ }

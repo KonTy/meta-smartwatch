@@ -31,6 +31,13 @@ SRC_URI = " git://android.googlesource.com/kernel/msm;branch=android-msm-beluga-
     file://0015-touchscreen-cyttsp5-Add-delay-for-wakeup-report.patch \
     file://0016-dts-msm8909w-Enable-more-GPU-clock-frequencies.patch \
     file://0017-linux3.4-ARM-8933-1-replace-Sun-Solaris-style-flag-on-section.patch \
+    file://0018-usb-otg-gate-LPM-on-device-suspend.patch \
+    file://0019-wcnss-add-graceful-PIL-control.patch \
+    file://0020-wcnss-PIL-control-device-ownership.patch \
+    file://0021-wcnss-serialize-trigger-and-remove.patch \
+    file://0022-wcnss-control-freezer-safe.patch \
+    file://0023-wcnss-keep-suspend-notifier-during-teardown.patch \
+    file://0024-cyttsp5-serialize-easy-wake-policy.patch \
 " 
 
 SRCREV = "c9e8c2ecb9a8b9453504c12469b73a3947060a4e"

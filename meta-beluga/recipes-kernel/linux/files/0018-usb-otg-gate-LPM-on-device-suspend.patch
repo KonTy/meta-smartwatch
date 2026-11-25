@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 06:40:00 -0800
+Subject: [PATCH] usb: gate Beluga device-suspend LPM behind Kconfig
+
+Keep the stock Qualcomm USB/ADB graph intact while allowing the Beluga DT to
+declare the existing device-suspend LPM capability only when the explicit
+candidate configuration is selected.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+---
+ arch/arm/boot/dts/oppo/sdw3100-msm8909w-oppo-common.dtsi | 4 ++++
+ drivers/usb/phy/Kconfig                                  | 9 +++++++++
+ drivers/usb/phy/phy-msm-usb.c                            | 5 ++++-
+ 3 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/dts/oppo/sdw3100-msm8909w-oppo-common.dtsi b/arch/arm/boot/dts/oppo/sdw3100-msm8909w-oppo-common.dtsi
+--- a/arch/arm/boot/dts/oppo/sdw3100-msm8909w-oppo-common.dtsi
++++ b/arch/arm/boot/dts/oppo/sdw3100-msm8909w-oppo-common.dtsi
+@@ -890,3 +890,7 @@
+ 		};
+ 	};
+ };
++
++&usb_otg {
++	qcom,hsusb-otg-lpm-on-dev-suspend;
++};
+diff --git a/drivers/usb/phy/Kconfig b/drivers/usb/phy/Kconfig
+--- a/drivers/usb/phy/Kconfig
++++ b/drivers/usb/phy/Kconfig
+@@ -263,4 +263,13 @@ config USB_MSM_OTG
+ 	  required after resetting the hardware and power management.
+ 	  This driver is required even for peripheral only or host only
+ 	  mode configurations.
++
++config BOLIDE_BELUGA_USB_LPM_ON_DEV_SUSPEND
++	bool "Beluga USB OTG LPM while a device-suspended bus is connected"
++	depends on USB_MSM_OTG && PM_SLEEP
++	help
++	  Enable the Beluga DT property that allows the Qualcomm HSUSB OTG
++	  controller to enter low-power mode after the connected host has
++	  suspended the USB device bus.  This is a candidate power policy;
++	  suspend, resume, charge and USB recovery must be qualified on device.
+ endmenu
+diff --git a/drivers/usb/phy/phy-msm-usb.c b/drivers/usb/phy/phy-msm-usb.c
+--- a/drivers/usb/phy/phy-msm-usb.c
++++ b/drivers/usb/phy/phy-msm-usb.c
+@@ -29,6 +29,7 @@
+ #include <linux/suspend.h>
+ #include <linux/of.h>
++#include <linux/kconfig.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/reset.h>
+@@ -3821,8 +3822,10 @@ struct msm_otg_platform_data *msm_otg_dt_to_pdata(struct platform_device *pdev)
+ 	pdata->pnoc_errata_fix = of_property_read_bool(node,
+ 				"qcom,hsusb-otg-pnoc-errata-fix");
+-	pdata->enable_lpm_on_dev_suspend = of_property_read_bool(node,
+-				"qcom,hsusb-otg-lpm-on-dev-suspend");
++	pdata->enable_lpm_on_dev_suspend =
++			IS_ENABLED(CONFIG_BOLIDE_BELUGA_USB_LPM_ON_DEV_SUSPEND) &&
++			of_property_read_bool(node,
++				"qcom,hsusb-otg-lpm-on-dev-suspend");
+ 	pdata->core_clk_always_on_workaround = of_property_read_bool(node,
+ 				"qcom,hsusb-otg-clk-always-on-workaround");
+ 	pdata->delay_lpm_on_disconnect = of_property_read_bool(node,
+ 				"qcom,hsusb-otg-delay-lpm");

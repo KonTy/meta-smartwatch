@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 06:45:00 -0800
+Subject: [PATCH] wcnss: add a graceful userspace PIL release control
+
+Expose the driver's existing reference-counted subsystem_get/subsystem_put
+lifecycle.  The control is intentionally not a force shutdown: other WCNSS
+holders continue to keep the PIL, rails and associated locks active.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+---
+ drivers/soc/qcom/wcnss/Kconfig      |   9 ++++++++
+ drivers/soc/qcom/wcnss/wcnss_wlan.c | 149 +++++++++++++++++++++++++++++
+ 2 files changed, 158 insertions(+)
+
+diff --git a/drivers/soc/qcom/wcnss/Kconfig b/drivers/soc/qcom/wcnss/Kconfig
+--- a/drivers/soc/qcom/wcnss/Kconfig
++++ b/drivers/soc/qcom/wcnss/Kconfig
+@@ -33,3 +33,12 @@
++config BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	bool "BolideOS Beluga WCNSS graceful PIL userspace control"
++	depends on WCNSS_CORE && WCNSS_CORE_PRONTO && MSM_SUBSYSTEM_RESTART
++	help
++	  Expose /sys/kernel/boot_wcnss/boot so userspace can release and
++	  reacquire this driver's reference-counted WCNSS PIL handle. The
++	  subsystem only reaches OFFLINE after all holders have been released
++	  and the normal peripheral-loader shutdown path has completed.
++
+ config CNSS_CRYPTO
+ 	tristate "Enable CNSS crypto support"
+ 	help
+diff --git a/drivers/soc/qcom/wcnss/wcnss_wlan.c b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+--- a/drivers/soc/qcom/wcnss/wcnss_wlan.c
++++ b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+@@ -25,6 +25,7 @@
+ #include <linux/pm_wakeup.h>
+ #include <linux/delay.h>
+ #include <linux/of.h>
++#include <linux/kobject.h>
+ #include <linux/of_gpio.h>
+ #include <linux/clk.h>
+ #include <linux/ratelimit.h>
+@@ -425,6 +426,11 @@ static struct {
+ 	/* dev control lock */
+ 	struct mutex ctrl_lock;
+ 	wait_queue_head_t read_wait;
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	struct mutex pil_lock;
++	bool pil_control_initialized;
++	bool pil_control_ready;
++#endif
+ 	struct qpnp_adc_tm_btm_param vbat_monitor_params;
+ 	struct qpnp_adc_tm_chip *adc_tm_dev;
+ 	struct qpnp_vadc_chip *vadc_dev;
+@@ -464,1 +470,124 @@
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++static struct kobject *boot_wcnss_obj;
++
++static int wcnss_pil_get(void)
++{
++	void *pil = NULL;
++	int retry = 0;
++	int ret = -EIO;
++
++	do {
++		pil = subsystem_get(WCNSS_PIL_DEVICE);
++		if (!IS_ERR_OR_NULL(pil)) {
++			penv->pil = pil;
++			return 0;
++		}
++
++		ret = IS_ERR(pil) ? PTR_ERR(pil) : -ENODEV;
++	} while (retry++ < WCNSS_MAX_PIL_RETRY);
++
++	return ret;
++}
++
++static int wcnss_pil_put(void)
++{
++	if (!penv)
++		return -ENODEV;
++
++	penv->pil_control_ready = false;
++	if (!penv->pil)
++		return 0;
++
++	subsystem_put(penv->pil);
++	penv->pil = NULL;
++	return 0;
++}
++
++static ssize_t wcnss_pil_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	int active;
++
++	if (!penv)
++		return -ENODEV;
++
++	mutex_lock(&penv->pil_lock);
++	if (!penv->pil_control_initialized) {
++		mutex_unlock(&penv->pil_lock);
++		return -EAGAIN;
++	}
++	active = penv->pil_control_ready && penv->pil && !IS_ERR(penv->pil);
++	mutex_unlock(&penv->pil_lock);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", active);
++}
++
++static ssize_t wcnss_pil_store(struct kobject *kobj,
++			       struct kobj_attribute *attr, const char *buf,
++			       size_t count)
++{
++	int requested;
++	int ret;
++
++	if (kstrtoint(buf, 0, &requested))
++		return -EINVAL;
++	if (requested != 0 && requested != 1)
++		return -EINVAL;
++	if (!penv)
++		return -ENODEV;
++
++	mutex_lock(&penv->pil_lock);
++	if (!penv->pil_control_initialized) {
++		mutex_unlock(&penv->pil_lock);
++		return -EAGAIN;
++	}
++
++	if (requested) {
++		if (penv->pil_control_ready && penv->pil && !IS_ERR(penv->pil)) {
++			ret = 0;
++		} else {
++			ret = wcnss_pil_get();
++			if (!ret)
++				penv->pil_control_ready = true;
++		}
++	} else {
++		if (penv->pil_control_ready)
++			ret = wcnss_pil_put();
++		else
++			ret = 0;
++	}
++	mutex_unlock(&penv->pil_lock);
++
++	return ret ? ret : count;
++}
++
++static struct kobj_attribute wcnss_pil_attribute =
++	__ATTR(boot, 0644, wcnss_pil_show, wcnss_pil_store);
++
++static int wcnss_pil_control_init(void)
++{
++	int ret;
++
++	boot_wcnss_obj = kobject_create_and_add("boot_wcnss", kernel_kobj);
++	if (!boot_wcnss_obj)
++		return -ENOMEM;
++
++	ret = sysfs_create_file(boot_wcnss_obj, &wcnss_pil_attribute.attr);
++	if (ret) {
++		kobject_put(boot_wcnss_obj);
++		boot_wcnss_obj = NULL;
++	}
++	return ret;
++}
++
++static void wcnss_pil_control_exit(void)
++{
++	if (boot_wcnss_obj) {
++		sysfs_remove_file(boot_wcnss_obj, &wcnss_pil_attribute.attr);
++		kobject_put(boot_wcnss_obj);
++		boot_wcnss_obj = NULL;
++	}
++}
++#endif
++
+ void wcnss_log(enum wcnss_log_type type, const char *_fmt, ...)
+@@ -3163,6 +3292,13 @@ static int wcnss_trigger_config(struct platform_device *pdev)
+ 	/* Remove pm_qos request */
+ 	wcnss_disable_pc_remove_req();
++
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	mutex_lock(&penv->pil_lock);
++	penv->pil_control_initialized = true;
++	penv->pil_control_ready = true;
++	mutex_unlock(&penv->pil_lock);
++#endif
+ 
+ 	return 0;
+ 
+ fail_ioremap2:
+@@ -3587,6 +3723,9 @@ wcnss_wlan_probe(struct platform_device *pdev)
+ 	mutex_init(&penv->ctrl_lock);
+ 	mutex_init(&penv->vbat_monitor_mutex);
+ 	mutex_init(&penv->pm_qos_mutex);
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	mutex_init(&penv->pil_lock);
++#endif
+ 	init_waitqueue_head(&penv->read_wait);
+ 
+ 	penv->user_cal_rcvd = 0;
+@@ -3652,6 +3791,13 @@ static int __init wcnss_wlan_init(void)
+ 	if (!wcnss_ipc_log)
+ 		wcnss_log(ERR, "Unable to create log context\n");
+ 
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	if (wcnss_pil_control_init()) {
++		ipc_log_context_destroy(wcnss_ipc_log);
++		return -ENODEV;
++	}
++#endif
++
+ 	platform_driver_register(&wcnss_wlan_driver);
+ 	platform_driver_register(&wcnss_wlan_ctrl_driver);
+ 	platform_driver_register(&wcnss_ctrl_driver);
+@@ -3672,6 +3818,9 @@ static void __exit wcnss_wlan_exit(void)
+ 	platform_driver_unregister(&wcnss_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_driver);
++#ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
++	wcnss_pil_control_exit();
++#endif
+ 	ipc_log_context_destroy(wcnss_ipc_log);
+ 	wcnss_ipc_log = NULL;
+ }

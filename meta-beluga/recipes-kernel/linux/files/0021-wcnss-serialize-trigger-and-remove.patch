@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 09:15:00 -0800
+Subject: [PATCH] wcnss: serialize trigger and platform teardown
+
+Pin WCNSS char-file lifetime across first trigger, single-flight the first
+configuration attempt, cache terminal failure without clearing penv, and make
+platform removal reject new opens and wait for active operations before teardown.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+
+--- a/drivers/soc/qcom/wcnss/wcnss_wlan.c
++++ b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+@@ -21,6 +21,7 @@
+ #include <linux/platform_data/qcom_wcnss_device.h>
+ #include <linux/workqueue.h>
+ #include <linux/jiffies.h>
++#include <linux/atomic.h>
+ #include <linux/gpio.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/delay.h>
+@@ -31,6 +32,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/kthread.h>
+ #include <linux/wait.h>
++#include <linux/completion.h>
+ #include <linux/uaccess.h>
+ #include <linux/suspend.h>
+ #include <linux/rwsem.h>
+@@ -428,6 +430,10 @@
+ 	/* dev control lock */
+ 	struct mutex ctrl_lock;
+ 	wait_queue_head_t read_wait;
++	struct mutex trigger_lock;
++	struct completion trigger_done;
++	bool trigger_in_progress;
++	int trigger_result;
+ 	struct qpnp_adc_tm_btm_param vbat_monitor_params;
+ 	struct qpnp_adc_tm_chip *adc_tm_dev;
+ 	struct qpnp_vadc_chip *vadc_dev;
+@@ -458,6 +464,45 @@
+ 
+ static void *wcnss_ipc_log;
+ 
++static DEFINE_MUTEX(wcnss_file_lifecycle_lock);
++static DECLARE_WAIT_QUEUE_HEAD(wcnss_file_lifecycle_wait);
++static atomic_t wcnss_file_open_count = ATOMIC_INIT(0);
++static bool wcnss_accepting_opens;
++
++static int wcnss_file_lifetime_get(void)
++{
++	mutex_lock(&wcnss_file_lifecycle_lock);
++	if (!wcnss_accepting_opens || !penv) {
++		mutex_unlock(&wcnss_file_lifecycle_lock);
++		return -ENODEV;
++	}
++	atomic_inc(&wcnss_file_open_count);
++	mutex_unlock(&wcnss_file_lifecycle_lock);
++	return 0;
++}
++
++static void wcnss_file_lifetime_put(void)
++{
++	if (atomic_dec_and_test(&wcnss_file_open_count))
++		wake_up_all(&wcnss_file_lifecycle_wait);
++}
++
++static void wcnss_start_accepting_opens(void)
++{
++	mutex_lock(&wcnss_file_lifecycle_lock);
++	wcnss_accepting_opens = true;
++	mutex_unlock(&wcnss_file_lifecycle_lock);
++}
++
++static void wcnss_stop_accepting_opens(void)
++{
++	mutex_lock(&wcnss_file_lifecycle_lock);
++	wcnss_accepting_opens = false;
++	mutex_unlock(&wcnss_file_lifecycle_lock);
++	wait_event(wcnss_file_lifecycle_wait,
++		   !atomic_read(&wcnss_file_open_count));
++}
++
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ struct wcnss_pil_control {
+ 	struct kobject kobj;
+@@ -2892,14 +2937,32 @@
+ 
+ static int wcnss_ctrl_open(struct inode *inode, struct file *file)
+ {
+-	int rc = 0;
++	int rc;
+ 
+-	if (!penv || penv->ctrl_device_opened)
++	rc = wcnss_file_lifetime_get();
++	if (rc)
++		return rc;
++	file->private_data = penv;
++
++	if (penv->ctrl_device_opened) {
++		file->private_data = NULL;
++		wcnss_file_lifetime_put();
+ 		return -EFAULT;
++	}
+ 
+ 	penv->ctrl_device_opened = 1;
+ 
+-	return rc;
++	return 0;
++}
++
++static int wcnss_ctrl_release(struct inode *inode, struct file *file)
++{
++	if (file->private_data) {
++		penv->ctrl_device_opened = 0;
++		file->private_data = NULL;
++		wcnss_file_lifetime_put();
++	}
++	return 0;
+ }
+ 
+ void process_usr_ctrl_cmd(u8 *buf, size_t len)
+@@ -2951,6 +3014,7 @@
+ 	.owner = THIS_MODULE,
+ 	.open = wcnss_ctrl_open,
+ 	.write = wcnss_ctrl_write,
++	.release = wcnss_ctrl_release,
+ };
+ 
+ static int
+@@ -3390,9 +3454,11 @@
+ 		wcnss_log(ERR, "Peripheral Loader failed on WCNSS.\n");
+ 		wcnss_pronto_log_debug_regs();
+ 		wcnss_reset_fiq(false);
+-		if (penv->wcnss_notif_hdle)
++		if (penv->wcnss_notif_hdle) {
+ 			subsys_notif_unregister_notifier(penv->wcnss_notif_hdle,
+ 							 &wnb);
++			penv->wcnss_notif_hdle = NULL;
++		}
+ #ifndef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ 		penv->pil = NULL;
+ #endif
+@@ -3426,9 +3492,10 @@
+ fail_gpio_res:
+ 	wcnss_disable_pc_remove_req();
+ fail:
+-	if (penv->wcnss_notif_hdle)
++	if (penv->wcnss_notif_hdle) {
+ 		subsys_notif_unregister_notifier(penv->wcnss_notif_hdle, &wnb);
+-	penv = NULL;
++		penv->wcnss_notif_hdle = NULL;
++	}
+ 	return ret;
+ }
+ 
+@@ -3524,25 +3591,58 @@
+ }
+ EXPORT_SYMBOL(wcnss_init_delayed_work);
+ 
+-static int wcnss_node_open(struct inode *inode, struct file *file)
++static int wcnss_trigger_once(struct platform_device *pdev)
+ {
+-	struct platform_device *pdev;
+-	int rc = 0;
++	int rc;
+ 
+-	if (!penv)
+-		return -EFAULT;
++	for (;;) {
++		mutex_lock(&penv->trigger_lock);
++		if (!penv->trigger_in_progress) {
++			if (penv->triggered) {
++				rc = penv->trigger_result;
++				mutex_unlock(&penv->trigger_lock);
++				return rc;
++			}
+ 
+-	if (!penv->triggered) {
+-		wcnss_log(INFO, DEVICE " triggered by userspace\n");
+-		pdev = penv->pdev;
+-		rc = wcnss_trigger_config(pdev);
+-		if (rc)
+-			return -EFAULT;
++			penv->trigger_in_progress = true;
++			penv->trigger_result = -EINPROGRESS;
++			reinit_completion(&penv->trigger_done);
++			mutex_unlock(&penv->trigger_lock);
++			break;
++		}
++		mutex_unlock(&penv->trigger_lock);
++		wait_for_completion(&penv->trigger_done);
+ 	}
+ 
++	wcnss_log(INFO, DEVICE " triggered by userspace\n");
++	rc = wcnss_trigger_config(pdev);
++	mutex_lock(&penv->trigger_lock);
++	penv->triggered = true;
++	penv->trigger_result = rc;
++	penv->trigger_in_progress = false;
++	complete_all(&penv->trigger_done);
++	mutex_unlock(&penv->trigger_lock);
+ 	return rc;
+ }
+ 
++static int wcnss_node_open(struct inode *inode, struct file *file)
++{
++	int rc;
++
++	rc = wcnss_file_lifetime_get();
++	if (rc)
++		return rc;
++	file->private_data = penv;
++
++	rc = wcnss_trigger_once(penv->pdev);
++	if (rc) {
++		file->private_data = NULL;
++		wcnss_file_lifetime_put();
++		return -EFAULT;
++	}
++	return 0;
++}
++
+ static ssize_t wcnss_wlan_read(struct file *fp, char __user
+ 			*buffer, size_t count, loff_t *position)
+ {
+@@ -3643,6 +3743,10 @@
+ 
+ static int wcnss_node_release(struct inode *inode, struct file *file)
+ {
++	if (file->private_data) {
++		file->private_data = NULL;
++		wcnss_file_lifetime_put();
++	}
+ 	return 0;
+ }
+ 
+@@ -3837,6 +3941,9 @@
+ 	mutex_init(&penv->ctrl_lock);
+ 	mutex_init(&penv->vbat_monitor_mutex);
+ 	mutex_init(&penv->pm_qos_mutex);
++	mutex_init(&penv->trigger_lock);
++	init_completion(&penv->trigger_done);
++	penv->trigger_result = -EAGAIN;
+ 	init_waitqueue_head(&penv->read_wait);
+ 
+ 	penv->user_cal_rcvd = 0;
+@@ -3861,9 +3968,11 @@
+ 	}
+ #endif
+ 
++	wcnss_start_accepting_opens();
+ 	ret = wcnss_cdev_register(pdev);
+ 	if (!ret)
+ 		return 0;
++	wcnss_stop_accepting_opens();
+ 
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ 	wcnss_pil_control_destroy(platform_get_drvdata(pdev));
+@@ -3879,6 +3988,7 @@
+ static int
+ wcnss_wlan_remove(struct platform_device *pdev)
+ {
++	wcnss_stop_accepting_opens();
+ #ifdef CONFIG_BOLIDE_BELUGA_WCNSS_PIL_CONTROL
+ 	wcnss_pil_control_destroy(platform_get_drvdata(pdev));
+ #else

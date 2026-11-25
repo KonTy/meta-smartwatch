@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BolideOS <noreply@bolideos.org>
+Date: Thu, 19 Nov 2026 10:25:00 -0800
+Subject: [PATCH] wcnss: keep PM notifier through driver teardown
+
+Keep POST_SUSPEND able to release the PM semaphore while platform driver
+removal waits for WCNSS char-file/control/PIL teardown.
+
+Upstream-Status: Inappropriate [BolideOS Beluga candidate policy]
+
+diff --git a/drivers/soc/qcom/wcnss/wcnss_wlan.c b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+--- a/drivers/soc/qcom/wcnss/wcnss_wlan.c
++++ b/drivers/soc/qcom/wcnss/wcnss_wlan.c
+@@ -4122,10 +4122,10 @@
+ 
+ static void __exit wcnss_wlan_exit(void)
+ {
+-	unregister_pm_notifier(&wcnss_pm_notifier);
+ 	platform_driver_unregister(&wcnss_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_ctrl_driver);
+ 	platform_driver_unregister(&wcnss_wlan_driver);
++	unregister_pm_notifier(&wcnss_pm_notifier);
+ 	ipc_log_context_destroy(wcnss_ipc_log);
+ 	wcnss_ipc_log = NULL;
+ }
