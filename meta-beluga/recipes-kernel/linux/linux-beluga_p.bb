@@ -57,4 +57,13 @@ do_install:append() {
     find ${D}/usr/src/ -name ..install.cmd | xargs rm -f
 }
 
+PACKAGE_PREPROCESS_FUNCS += "fix_beluga_bootimg_ownership"
+
+# mkboot installs boot.img during do_deploy, outside the package fakeroot.
+fix_beluga_bootimg_ownership() {
+    if [ -e ${D}/${KERNEL_IMAGEDEST}/boot.img ]; then
+        chown root:root ${D}/${KERNEL_IMAGEDEST}/boot.img
+    fi
+}
+
 inherit mkboot old-kernel-gcc-hdrs
